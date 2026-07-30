@@ -155,193 +155,182 @@ class PrognosticsSystem:
             classification_thresholds=self.classification_thresholds,
             h_stop=policy.get("h_stop", H_STOP_RUL), h_inspect=policy.get("h_inspect", H_INSPECT_RUL))
 </gradio-file>
-
 <!-- 5. Main Application Entrypoint -->
 <gradio-file name="app.py" entrypoint>
-import gradio as gr
-import pandas as pd
-import numpy as np
-import matplotlib.pyplot as plt
-import joblib
-import asyncio
-import os
-from pyodide.http import pyfetch
-
-from cmapss_lib.config import BASE_COLS
-from cmapss_lib.decision import persistent_alert_series
-from cmapss_lib.prognostics import PrognosticsSystem
-
-# UPDATE THESE NAMES TO MATCH YOUR EXPORTED ARTIFACTS EXACTLY
-ASSET_FILES = [
-    "./dataset/test_FD001.txt",
-    "./artifacts/feature_pipeline_FD001.joblib",
-    "./artifacts/rul_model_FD001.joblib",
-    "./artifacts/conformal_quantiles_FD001.joblib",
-    "./artifacts/classifiers_FD001.joblib",
-    "./artifacts/classification_thresholds_FD001.joblib",
-    "./artifacts/anomaly_model_FD001.joblib",
-    "./artifacts/anomaly_scaler_FD001.joblib",
-    "./artifacts/anomaly_meta_FD001.joblib"
-]
-
-# Ensure directories exist in the VFS
-os.makedirs("dataset", exist_ok=True)
-os.makedirs("artifacts", exist_ok=True)
-
-loaded_system = None
-feature_pipeline = None
-
-async def download_assets():
-    """Fetches artifacts from HF Static server into Pyodide VFS"""
-    for filepath in ASSET_FILES:
+    import gradio as gr
+    import pandas as pd
+    import numpy as np
+    import matplotlib.pyplot as plt
+    import joblib
+    import asyncio
+    import os
+    from pyodide.http import pyfetch
+    
+    from cmapss_lib.config import BASE_COLS
+    from cmapss_lib.decision import persistent_alert_series
+    from cmapss_lib.prognostics import PrognosticsSystem
+    
+    # Updated to match the exact artifact structure from your screenshot
+    ASSET_FILES = [
+        "./dataset/test_FD001.txt",
+        "./artifacts/feature_pipeline_FD001.joblib",
+        "./artifacts/task3_champion_meta_FD001.joblib",
+        "./artifacts/task4_classification_meta_FD001.joblib",
+        "./artifacts/task5_anomaly_FD001.joblib",
+        "./artifacts/task7_uncertainty_FD001.joblib"
+    ]
+    
+    # Ensure directories exist in the WebAssembly VFS
+    os.makedirs("dataset", exist_ok=True)
+    os.makedirs("artifacts", exist_ok=True)
+    
+    loaded_system = None
+    feature_pipeline = None
+    
+    async def download_assets():
+        """Fetches artifacts from HF Static server into Pyodide VFS"""
+        for filepath in ASSET_FILES:
+            try:
+                response = await pyfetch(filepath)
+                with open(filepath, "wb") as f:
+                    f.write(await response.bytes())
+                print(f"Successfully downloaded {filepath}")
+            except Exception as e:
+                print(f"Could not download {filepath}: {e}")
+    
+    def init_system():
+        """Loads consolidated task artifacts and instantiates PrognosticsSystem"""
+        global loaded_system, feature_pipeline
         try:
-            response = await pyfetch(filepath)
-            with open(filepath, "wb") as f:
-                f.write(await response.bytes())
-            print(f"Successfully downloaded {filepath}")
-        except Exception as e:
-            print(f"Could not download {filepath} (It might not exist yet): {e}")
-
-def init_system():
-    """Loads artifacts and instantiates PrognosticsSystem"""
-    global loaded_system, feature_pipeline
-    try:
-        # Load the feature pipeline
-        feature_pipeline = joblib.load("./artifacts/feature_pipeline_FD001.joblib")
-        
-        # Load prognostic artifacts
-        anomaly_meta = joblib.load("./artifacts/anomaly_meta_FD001.joblib")
-        
-        loaded_system = PrognosticsSystem(
-            rul_model=joblib.load("./artifacts/rul_model_FD001.joblib"),
-            rul_pred_col="RUL_pred",
-            conformal_quantiles=joblib.load("./artifacts/conformal_quantiles_FD001.joblib"),
-            life_region_fn=lambda r: pd.cut(r, bins=[-np.inf, 30, 100, np.inf], labels=["near_failure", "mid_life", "early_life"]),
-            classifiers=joblib.load("./artifacts/classifiers_FD001.joblib"),
-            classification_thresholds=joblib.load("./artifacts/classification_thresholds_FD001.joblib"),
-            anomaly_model=joblib.load("./artifacts/anomaly_model_FD001.joblib"),
-            anomaly_scaler=joblib.load("./artifacts/anomaly_scaler_FD001.joblib"),
-            anomaly_feature_cols=anomaly_meta["feature_cols"],
-            anomaly_cal_scores_sorted=anomaly_meta["cal_scores_sorted"],
-            anomaly_threshold=anomaly_meta["threshold"]
-        )
-        return "✅ System initialized successfully."
-    except Exception as e:
-        return f"⚠️ Model loading pending or failed: {str(e)}"
-
-def plot_trajectory(df, engine_id, current_cycle):
-    """Plots a key sensor trajectory up to the current cycle."""
-    eng_data = df[df["engine_id"] == engine_id].copy()
-    fig, ax = plt.subplots(figsize=(8, 4))
-    ax.plot(eng_data["cycle"], eng_data["sensor_11"], label="Sensor 11 (Ps30)", color="#2c3e50")
-    ax.axvline(x=current_cycle, color="#e74c3c", linestyle="--", label="Current Query Cycle")
-    ax.set_title(f"Engine {engine_id} Sensor 11 Trajectory")
-    ax.set_xlabel("Cycle")
-    ax.set_ylabel("Sensor Reading")
-    ax.legend()
-    return fig
-
-def run_diagnostics(engine_id, current_cycle):
-    """Executes the full inference pipeline."""
-    if feature_pipeline is None or loaded_system is None:
-        return None, "System not loaded.", "", "", "Artifacts missing. Please upload joblib files.", ""
-
-    # 1. Load Data
-    try:
-        df = pd.read_csv("./dataset/test_FD001.txt", sep=r"\s+", header=None, names=BASE_COLS)
-    except:
-        return None, "Data file not found.", "", "", "Please ensure test_FD001.txt is tracked.", ""
-
-    # Filter to engine and requested cycle history
-    eng_df = df[(df["engine_id"] == engine_id) & (df["cycle"] <= current_cycle)].copy()
-    if eng_df.empty:
-        return None, "No data available.", "", "", "", ""
-        
-    fig = plot_trajectory(df, engine_id, current_cycle)
-
-    # 2. Causal Feature Transformation (Entire history to compute rolling/EW stats)
-    feat_df = feature_pipeline.transform_engine(eng_df)
-    
-    # 3. Anomaly Scoring (Entire history to evaluate persistence)
-    anom_history = loaded_system.anomaly_score(feat_df)
-    
-    # Evaluate persistence (m=2 alerts in last n=3 cycles)
-    pers_array = persistent_alert_series(anom_history["anomaly_alert"], eng_df["cycle"], threshold=1)
-    persistent_flag = pers_array[-1]
-    
-    # 4. Extract current cycle for supervised models
-    current_features = feat_df.iloc[[-1]]
-    
-    rul_out = loaded_system.predict_rul(current_features, interval=True)
-    risk_out = loaded_system.failure_risk(current_features)
-    
-    rul_hat = int(rul_out["RUL_pred"].iloc[0])
-    rul_lo = int(rul_out["rul_lo"].iloc[0])
-    rul_hi = int(rul_out["rul_hi"].iloc[0])
-    
-    p10 = risk_out["proba_h10_calibrated"].iloc[0]
-    p20 = risk_out["proba_h20_calibrated"].iloc[0]
-    p30 = risk_out["proba_h30_calibrated"].iloc[0]
-    
-    anom_pct = anom_history["anomaly_pct"].iloc[-1]
-    
-    # 5. Execute Fused Decision Policy
-    outputs = {
-        "p10": p10, "p30": p30, 
-        "rul_hat": rul_hat, "rul_lo": rul_lo, "rul_hi": rul_hi, 
-        "persistent": persistent_flag
-    }
-    action, reason = loaded_system.recommend(outputs)
-    
-    # Formatting Outputs
-    rul_md = f"### Point Estimate: **{rul_hat} cycles**\n*95% Prediction Interval: [{rul_lo}, {rul_hi}]*"
-    risk_md = f"- **10-Cycle Risk:** {p10:.1%}\n- **20-Cycle Risk:** {p20:.1%}\n- **30-Cycle Risk:** {p30:.1%}"
-    anomaly_md = f"**Health Percentile:** {anom_pct:.1%}\n**Persistent Alert:** {'Yes' if persistent_flag else 'No'}"
-    
-    color = "red" if action == "STOP" else "orange" if action == "INSPECT" else "green"
-    action_md = f"<h2 style='color: {color};'>{action}</h2>\n**Trigger:** {reason}"
-    
-    meta_md = f"Engine: {engine_id} | Cycle Evaluated: {current_cycle} | Condition: Global | Model: Champion Pipeline"
-    
-    return fig, rul_md, risk_md, anomaly_md, action_md, meta_md
-
-# Gradio Interface
-with gr.Blocks(theme=gr.themes.Base()) as app:
-    gr.Markdown("# 🚀 NASA C-MAPSS Jet Engine Hospital")
-    gr.Markdown("An early-warning maintenance system executing multi-task feature engineering, split-conformal regression, and anomaly detection directly in the browser.")
-    
-    status_text = gr.Markdown("⏳ Initializing environment...")
-    
-    with gr.Row():
-        with gr.Column(scale=1):
-            engine_input = gr.Number(value=1, label="Engine ID", precision=0)
-            cycle_input = gr.Slider(minimum=1, maximum=350, value=100, step=1, label="Current Cycle T(i)")
-            btn = gr.Button("Run Diagnostics", variant="primary")
-            action_out = gr.Markdown(label="Maintenance Action")
-            meta_out = gr.Markdown(label="Metadata")
+            # Load the feature pipeline
+            feature_pipeline = joblib.load("./artifacts/feature_pipeline_FD001.joblib")
             
-        with gr.Column(scale=2):
-            plot_out = gr.Plot(label="Sensor History")
-            with gr.Row():
-                rul_out = gr.Markdown(label="RUL Regression")
-                risk_out = gr.Markdown(label="Failure Classification")
-                anom_out = gr.Markdown(label="Unsupervised Detection")
-
-    btn.click(
-        fn=run_diagnostics,
-        inputs=[engine_input, cycle_input],
-        outputs=[plot_out, rul_out, risk_out, anom_out, action_out, meta_out]
-    )
-
-    app.load(init_system, inputs=None, outputs=status_text)
-
-async def main():
-    await download_assets()
-
-asyncio.ensure_future(main())
-app.launch()
-</gradio-file>
-</gradio-lite>
-
-</body>
-</html>
+            # Load the consolidated task meta files
+            task3_meta = joblib.load("./artifacts/task3_champion_meta_FD001.joblib")
+            task4_meta = joblib.load("./artifacts/task4_classification_meta_FD001.joblib")
+            task5_meta = joblib.load("./artifacts/task5_anomaly_FD001.joblib")
+            task7_meta = joblib.load("./artifacts/task7_uncertainty_FD001.joblib")
+            
+            # Instantiate the system. 
+            # NOTE: You may need to adjust the dictionary keys (e.g., ["model"], ["scaler"]) 
+            # depending on exactly what you named them when you dumped the dicts in your notebook.
+            loaded_system = PrognosticsSystem(
+                rul_model=task3_meta["model"] if isinstance(task3_meta, dict) else task3_meta,
+                rul_pred_col="RUL_pred",
+                conformal_quantiles=task7_meta["quantiles"] if isinstance(task7_meta, dict) else task7_meta,
+                life_region_fn=lambda r: pd.cut(r, bins=[-np.inf, 30, 100, np.inf], labels=["near_failure", "mid_life", "early_life"]),
+                classifiers=task4_meta["classifiers"] if isinstance(task4_meta, dict) else task4_meta,
+                classification_thresholds=task4_meta["thresholds"] if isinstance(task4_meta, dict) else task4_meta,
+                anomaly_model=task5_meta["model"] if isinstance(task5_meta, dict) else task5_meta,
+                anomaly_scaler=task5_meta["scaler"] if isinstance(task5_meta, dict) else task5_meta,
+                anomaly_feature_cols=task5_meta["feature_cols"],
+                anomaly_cal_scores_sorted=task5_meta["cal_scores_sorted"],
+                anomaly_threshold=task5_meta["threshold"]
+            )
+            return "✅ System initialized successfully."
+        except Exception as e:
+            return f"⚠️ Model loading pending or failed: {str(e)}"
+    
+    def plot_trajectory(df, engine_id, current_cycle):
+        """Plots a key sensor trajectory up to the current cycle."""
+        eng_data = df[df["engine_id"] == engine_id].copy()
+        fig, ax = plt.subplots(figsize=(8, 4))
+        ax.plot(eng_data["cycle"], eng_data["sensor_11"], label="Sensor 11 (Ps30)", color="#2c3e50")
+        ax.axvline(x=current_cycle, color="#e74c3c", linestyle="--", label="Current Query Cycle")
+        ax.set_title(f"Engine {engine_id} Sensor 11 Trajectory")
+        ax.set_xlabel("Cycle")
+        ax.set_ylabel("Sensor Reading")
+        ax.legend()
+        return fig
+    
+    def run_diagnostics(engine_id, current_cycle):
+        """Executes the full inference pipeline."""
+        if feature_pipeline is None or loaded_system is None:
+            return None, "System not loaded.", "", "", "Artifacts missing. Waiting for download...", ""
+    
+        # 1. Load Data
+        try:
+            df = pd.read_csv("./dataset/test_FD001.txt", sep=r"\s+", header=None, names=BASE_COLS)
+        except:
+            return None, "Data file not found.", "", "", "Please ensure test_FD001.txt is tracked.", ""
+    
+        eng_df = df[(df["engine_id"] == engine_id) & (df["cycle"] <= current_cycle)].copy()
+        if eng_df.empty:
+            return None, "No data available.", "", "", "", ""
+            
+        fig = plot_trajectory(df, engine_id, current_cycle)
+    
+        # 2. Causal Feature Transformation
+        feat_df = feature_pipeline.transform_engine(eng_df)
+        
+        # 3. Anomaly Scoring
+        anom_history = loaded_system.anomaly_score(feat_df)
+        pers_array = persistent_alert_series(anom_history["anomaly_alert"], eng_df["cycle"], threshold=1)
+        persistent_flag = pers_array[-1]
+        
+        # 4. Supervised Inference
+        current_features = feat_df.iloc[[-1]]
+        rul_out = loaded_system.predict_rul(current_features, interval=True)
+        risk_out = loaded_system.failure_risk(current_features)
+        
+        rul_hat = int(rul_out["RUL_pred"].iloc[0])
+        rul_lo = int(rul_out["rul_lo"].iloc[0])
+        rul_hi = int(rul_out["rul_hi"].iloc[0])
+        
+        p10 = risk_out["proba_h10_calibrated"].iloc[0]
+        p20 = risk_out["proba_h20_calibrated"].iloc[0]
+        p30 = risk_out["proba_h30_calibrated"].iloc[0]
+        anom_pct = anom_history["anomaly_pct"].iloc[-1]
+        
+        # 5. Fused Decision Policy
+        outputs = {
+            "p10": p10, "p30": p30, 
+            "rul_hat": rul_hat, "rul_lo": rul_lo, "rul_hi": rul_hi, 
+            "persistent": persistent_flag
+        }
+        action, reason = loaded_system.recommend(outputs)
+        
+        # Formatting
+        rul_md = f"### Point Estimate: **{rul_hat} cycles**\n*95% Prediction Interval: [{rul_lo}, {rul_hi}]*"
+        risk_md = f"- **10-Cycle Risk:** {p10:.1%}\n- **20-Cycle Risk:** {p20:.1%}\n- **30-Cycle Risk:** {p30:.1%}"
+        anomaly_md = f"**Health Percentile:** {anom_pct:.1%}\n**Persistent Alert:** {'Yes' if persistent_flag else 'No'}"
+        
+        color = "red" if action == "STOP" else "orange" if action == "INSPECT" else "green"
+        action_md = f"<h2 style='color: {color};'>{action}</h2>\n**Trigger:** {reason}"
+        meta_md = f"Engine: {engine_id} | Cycle: {current_cycle} | Condition: Global | Model: Champion Pipeline"
+        
+        return fig, rul_md, risk_md, anomaly_md, action_md, meta_md
+    
+    with gr.Blocks(theme=gr.themes.Base()) as app:
+        gr.Markdown("# 🚀 NASA C-MAPSS Jet Engine Hospital")
+        gr.Markdown("An early-warning maintenance system executing multi-task feature engineering, split-conformal regression, and anomaly detection directly in the browser.")
+        status_text = gr.Markdown("⏳ Initializing environment...")
+        
+        with gr.Row():
+            with gr.Column(scale=1):
+                engine_input = gr.Number(value=1, label="Engine ID", precision=0)
+                cycle_input = gr.Slider(minimum=1, maximum=350, value=100, step=1, label="Current Cycle T(i)")
+                btn = gr.Button("Run Diagnostics", variant="primary")
+                action_out = gr.Markdown(label="Maintenance Action")
+                meta_out = gr.Markdown(label="Metadata")
+                
+            with gr.Column(scale=2):
+                plot_out = gr.Plot(label="Sensor History")
+                with gr.Row():
+                    rul_out = gr.Markdown(label="RUL Regression")
+                    risk_out = gr.Markdown(label="Failure Classification")
+                    anom_out = gr.Markdown(label="Unsupervised Detection")
+    
+        btn.click(
+            fn=run_diagnostics,
+            inputs=[engine_input, cycle_input],
+            outputs=[plot_out, rul_out, risk_out, anom_out, action_out, meta_out]
+        )
+        app.load(init_system, inputs=None, outputs=status_text)
+    
+    async def main():
+        await download_assets()
+    
+    asyncio.ensure_future(main())
+    app.launch()
+    </gradio-file>
