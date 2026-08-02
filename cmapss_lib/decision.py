@@ -67,19 +67,22 @@ def uncertainty_aware_action(p10, p30, rul_hat, rul_lo, rul_hi, persistent,
     reasons = []
     interval_confirms_stop = rul_hi <= h_stop     # even the pessimistic-for-safety upper bound says STOP
     point_says_stop = rul_hat <= h_stop
+    class_stop = p10 >= classification_thresholds[10]
+    class_inspect = p30 >= classification_thresholds[30]
+    point_inspect = rul_hat <= h_inspect
     corroborated = persistent or (p10 >= classification_thresholds[10])
 
-    if p10 >= classification_thresholds[10]: reasons.append("p10_calibrated>=thr")
+    if class_stop: reasons.append("p10_calibrated>=thr")
     if point_says_stop: reasons.append("RUL_point<=10")
     if interval_confirms_stop: reasons.append("RUL_interval_upper<=10")
     if persistent: reasons.append("persistent_anomaly")
-    if p30 >= classification_thresholds[30]: reasons.append("p30_calibrated>=thr")
-    if rul_hat <= h_inspect: reasons.append("RUL_point<=30")
+    if class_inspect: reasons.append("p30_calibrated>=thr")
+    if point_inspect: reasons.append("RUL_point<=30")
 
-    if point_says_stop and not interval_confirms_stop and not corroborated:
-        return "INSPECT", "model_uncertainty:" + ",".join(reasons)
+    # if point_says_stop and not interval_confirms_stop and not corroborated:
+    #     return "INSPECT", "model_uncertainty:" + ",".join(reasons)
     if interval_confirms_stop or (point_says_stop and corroborated):
-        return "STOP", ",".join(reasons)
+        return "STOP", ",".join(reasons) or "corroborated"
     if reasons:
         return "INSPECT", ",".join(reasons)
     return "CONTINUE", "none"

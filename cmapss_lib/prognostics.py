@@ -56,7 +56,7 @@ class PrognosticsSystem:
         self.anomaly_model = anomaly_model
         self.anomaly_scaler = anomaly_scaler
         self.anomaly_feature_cols = list(anomaly_feature_cols)
-        self.anomaly_cal_sorted = np.sort(np.asarray(anomaly_cal_scores_sorted, dtype=float))
+        self.anomaly_cal_scores_sorted = np.sort(np.asarray(anomaly_cal_scores_sorted, dtype=float))
         self.anomaly_threshold = anomaly_threshold
         self.decision_policy = decision_policy or {}
 
@@ -97,7 +97,7 @@ class PrognosticsSystem:
             raw = np.mean((X - recon) ** 2, axis=1)
         else:
             raw = self.anomaly_model(X)                          # bare callable, e.g. a score fn
-        pct = cal_percentile(raw, self.anomaly_cal_sorted)
+        pct = cal_percentile(raw, self.anomaly_cal_scores_sorted)
         return pd.DataFrame({"anomaly_raw": raw, "anomaly_pct": pct,
                               "anomaly_alert": (raw >= self.anomaly_threshold).astype(int)},
                              index=features.index)
