@@ -6,3 +6,6 @@ venv/
 .vscode/
 .idea/
 dataset/
+.qodo/
+cmapss_lib/__pycache__/
+space_shapenet/

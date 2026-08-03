@@ -184,7 +184,7 @@ engine_cache_{ds}.csv
 
 ### Deploying to Hugging Face Spaces
 ```bash
-git clone https://huggingface.co/spaces/<your-username>/<space-name> hf-space
+git clone https://huggingface.co/spaces/Amirrzh/CMAPSS hf-space
 cd hf-space
 git lfs install                    # required — some joblib model files exceed HF's non-LFS size limit
 cp -r ../app.py ../cmapss_lib ../requirements.txt <trimmed-artifacts>/ .
